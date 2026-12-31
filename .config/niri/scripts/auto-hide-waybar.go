@@ -7,161 +7,124 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"strconv"
-	"strings"
-	"syscall"
+	"regexp"
 )
 
-var waybarPid int
-var socketPath = os.Getenv("NIRI_SOCKET")
+type state struct {
+	Ok struct {
+		Workspaces []struct {
+			Output         string  `json:"output"`
+			IsActive       bool    `json:"is_active"`
+			ActiveWindowID *uint64 `json:"active_window_id"`
+		}
+		Windows []struct {
+			ID         uint64 `json:"id"`
+			IsFloating bool   `json:"is_floating"`
+		}
+	}
+	Err string
+}
 
-const STATE_FILE = "/tmp/waybar-visible"
+func setWaybar(output string, show bool) {
+	sig := "-USR2" // hide
+	if show {
+		sig = "-USR1" // show
+	}
+	pattern := `^([^ ]*/)?waybar .*config-` + regexp.QuoteMeta(output) + `\.jsonc`
+	if err := exec.Command("pkill", sig, "-f", pattern).Run(); err != nil {
+		fmt.Fprintln(os.Stderr, "Waybar signal error:", output, err)
+	}
+}
 
-const (
-	windowOpenedOrChanged        = "WindowOpenedOrChanged"
-	workspaceActiveWindowChanged = "WorkspaceActiveWindowChanged"
-	workspaceActivated           = "WorkspaceActivated"
-	overviewOpenedOrClosed       = "OverviewOpenedOrClosed"
-	windowFocusChanged           = "WindowFocusChanged"
-)
+func sendRequest(conn net.Conn, reader *bufio.Reader, request string) ([]byte, error) {
+	if _, err := fmt.Fprintf(conn, "%q\n", request); err != nil {
+		return nil, err
+	}
+	return reader.ReadBytes('\n')
+}
 
-func init() {
-	out, err := exec.Command("pgrep", "waybar").Output()
+func autoToggle(conn net.Conn, reader *bufio.Reader, overview bool) {
+	var s state
+	for _, req := range []string{"Workspaces", "Windows"} {
+		data, err := sendRequest(conn, reader, req)
+		if err == nil {
+			err = json.Unmarshal(data, &s)
+		}
+		if err != nil || s.Err != "" {
+			fmt.Fprintln(os.Stderr, req, "request failed:", err, s.Err)
+			return
+		}
+	}
+
+	floating := map[uint64]bool{}
+	for _, w := range s.Ok.Windows {
+		floating[w.ID] = w.IsFloating
+	}
+
+	for _, ws := range s.Ok.Workspaces {
+		if ws.IsActive {
+			id := ws.ActiveWindowID
+			setWaybar(ws.Output, overview || id == nil || floating[*id])
+		}
+	}
+}
+
+func dial() net.Conn {
+	conn, err := net.Dial("unix", os.Getenv("NIRI_SOCKET"))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "Waybar not found error: ", err)
+		fmt.Fprintln(os.Stderr, "Dial error:", err)
 		os.Exit(1)
 	}
-	file, err := os.Create(STATE_FILE)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Create file error: ", err)
-	}
-	file.Close()
-
-	pids := strings.Split(string(out), "\n")
-	pids = pids[:len(pids)-1]
-
-	waybarPid, err = strconv.Atoi(pids[0])
-	fmt.Println("Waybar PID:", waybarPid)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "PID parse error: ", err)
-		os.Exit(0)
-	}
-}
-
-func toggleWaybar() {
-	if err := syscall.Kill(waybarPid, syscall.SIGUSR1); err != nil {
-		fmt.Fprintln(os.Stderr, "Waybar toggle error: ", err)
-	}
-}
-
-func showWaybar() {
-	if _, err := os.Stat(STATE_FILE); os.IsNotExist(err) {
-		toggleWaybar()
-		file, err := os.Create(STATE_FILE)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "Create file error: ", err)
-		}
-		file.Close()
-	}
-}
-
-func hideWaybar() {
-	if _, err := os.Stat(STATE_FILE); err == nil {
-		toggleWaybar()
-		if err := os.Remove(STATE_FILE); err != nil {
-			fmt.Fprintln(os.Stderr, "Delete file error: ", err)
-		}
-	}
-}
-
-func AutoToggle(conn net.Conn) {
-	result := sendEvent(conn, "FocusedWindow")
-	if result == nil {
-		return
-	}
-	var raw map[string]any
-	if err := json.Unmarshal(result, &raw); err != nil {
-		fmt.Fprintln(os.Stderr, "Unmarshal error: ", err)
-		return
-	}
-	fwOk := raw["Ok"].(map[string]any)
-	if fwOk["FocusedWindow"] == nil {
-		showWaybar()
-		return
-	}
-	/* Comment out all the lines below except hideWaybar() to hide waybar on focused floating window */
-	fw := fwOk["FocusedWindow"].(map[string]any)
-	isFloating := fw["is_floating"].(bool)
-	if isFloating {
-		showWaybar()
-	} else {
-		hideWaybar()
-	}
-}
-
-func sendEvent(conn net.Conn, eventType string) []byte {
-	msg := fmt.Sprintf("\"%s\"\n", eventType)
-	if _, err := conn.Write([]byte(msg)); err != nil {
-		fmt.Fprintln(os.Stderr, "Write error: ", err)
-		return nil
-	}
-	reader := bufio.NewReader(conn)
-	response, err := reader.ReadBytes('\n')
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Read error: ", err)
-		return nil
-	}
-	return response
+	return conn
 }
 
 func main() {
-	streamConn, err := net.Dial("unix", socketPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Dial error: ", err)
-		os.Exit(1)
-	}
-	defer streamConn.Close()
+	stream := dial()
+	defer stream.Close()
 
-	eventConn, err := net.Dial("unix", socketPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Dial error", err)
-		return
-	}
-	defer eventConn.Close()
+	requests := dial()
+	defer requests.Close()
+	reader := bufio.NewReader(requests)
 
-	if _, err = streamConn.Write([]byte("\"EventStream\"\n")); err != nil {
-		fmt.Fprintln(os.Stderr, "Write error: ", err)
+	if _, err := fmt.Fprintln(stream, `"EventStream"`); err != nil {
+		fmt.Fprintln(os.Stderr, "Write error:", err)
 		return
 	}
 
-	scanner := bufio.NewScanner(streamConn)
+	scanner := bufio.NewScanner(stream)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
-	var overviewMode = false
+	overview := false
+	autoToggle(requests, reader, overview)
+
 	for scanner.Scan() {
-		line := scanner.Text()
-
-		var event map[string]any
-		if err = json.Unmarshal([]byte(line), &event); err != nil {
-			fmt.Fprintln(os.Stderr, "Unmarshal error: ", err)
+		var event map[string]json.RawMessage
+		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
+			fmt.Fprintln(os.Stderr, "Unmarshal error:", err)
 			continue
 		}
 
-		if event[overviewOpenedOrClosed] != nil {
-			var raw map[string]any
-			if err := json.Unmarshal([]byte(line), &raw); err != nil {
-				fmt.Fprintln(os.Stderr, "Unmarshal error: ", err)
-				continue
-			}
-			overviewMode = (raw["OverviewOpenedOrClosed"].(map[string]any))["is_open"].(bool)
-			if overviewMode {
-				showWaybar()
-			} else {
-				AutoToggle(eventConn)
-			}
-		} else if !overviewMode && (event[workspaceActiveWindowChanged] != nil || event[windowOpenedOrChanged] != nil || event[workspaceActivated] != nil || event[windowFocusChanged] != nil) {
-			AutoToggle(eventConn)
-		}
+		for name, body := range event {
+			switch name {
+			case "OverviewOpenedOrClosed":
+				var ov struct {
+					IsOpen bool `json:"is_open"`
+				}
+				if err := json.Unmarshal(body, &ov); err != nil {
+					fmt.Fprintln(os.Stderr, "Overview error:", err)
+					continue
+				}
+				overview = ov.IsOpen
+				autoToggle(requests, reader, overview)
 
+			case "WorkspacesChanged", "WorkspaceActivated", "WorkspaceActiveWindowChanged",
+				"WindowsChanged", "WindowOpenedOrChanged", "WindowClosed", "WindowFocusChanged":
+				autoToggle(requests, reader, overview)
+			}
+		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintln(os.Stderr, "Event stream error:", err)
+	}
 }

@@ -2,11 +2,12 @@ alias ls='eza -1 --color=always --icons=always --hyperlink --group-directories-f
 alias cat='bat'
 alias rm='rm -i'
 alias mkdir='mkdir -p'
+#alias arch='uname -m'
 alias cd='z'
 
 if status is-interactive
     set -g fish_greeting
-    fastfetch --logo-recache true
+    fastfetch --logo-cache regen
     # stty -icanon -echo
     # dd bs=1 count=1 >/dev/null 2>&1
     # stty icanon echo
