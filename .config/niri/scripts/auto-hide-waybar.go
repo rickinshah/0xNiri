@@ -7,7 +7,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
+	"syscall"
 )
 
 type state struct {
@@ -15,6 +17,7 @@ type state struct {
 		Workspaces []struct {
 			Output         string  `json:"output"`
 			IsActive       bool    `json:"is_active"`
+			IsFocused      bool    `json:"is_focused"`
 			ActiveWindowID *uint64 `json:"active_window_id"`
 		}
 		Windows []struct {
@@ -24,6 +27,11 @@ type state struct {
 	}
 	Err string
 }
+
+var (
+	lastAuto = map[string]bool{} // last automatic state per display
+	flipped  = map[string]bool{} // manual override per display
+)
 
 func setWaybar(output string, show bool) {
 	sig := "-USR2" // hide
@@ -43,7 +51,7 @@ func sendRequest(conn net.Conn, reader *bufio.Reader, request string) ([]byte, e
 	return reader.ReadBytes('\n')
 }
 
-func autoToggle(conn net.Conn, reader *bufio.Reader, overview bool) {
+func autoToggle(conn net.Conn, reader *bufio.Reader, overview, toggle bool) {
 	var s state
 	for _, req := range []string{"Workspaces", "Windows"} {
 		data, err := sendRequest(conn, reader, req)
@@ -62,10 +70,22 @@ func autoToggle(conn net.Conn, reader *bufio.Reader, overview bool) {
 	}
 
 	for _, ws := range s.Ok.Workspaces {
-		if ws.IsActive {
-			id := ws.ActiveWindowID
-			setWaybar(ws.Output, overview || id == nil || floating[*id])
+		if !ws.IsActive {
+			continue
 		}
+		id := ws.ActiveWindowID
+		show := overview || id == nil || floating[*id]
+
+		// A change in automatic state cancels the manual override.
+		if prev, ok := lastAuto[ws.Output]; ok && prev != show {
+			delete(flipped, ws.Output)
+		}
+		lastAuto[ws.Output] = show
+
+		if toggle && ws.IsFocused {
+			flipped[ws.Output] = !flipped[ws.Output]
+		}
+		setWaybar(ws.Output, show != flipped[ws.Output])
 	}
 }
 
@@ -79,6 +99,10 @@ func dial() net.Conn {
 }
 
 func main() {
+	// Register first, so an early toggle doesn't kill the program.
+	toggles := make(chan os.Signal, 1)
+	signal.Notify(toggles, syscall.SIGUSR1)
+
 	stream := dial()
 	defer stream.Close()
 
@@ -88,43 +112,57 @@ func main() {
 
 	if _, err := fmt.Fprintln(stream, `"EventStream"`); err != nil {
 		fmt.Fprintln(os.Stderr, "Write error:", err)
-		return
+		os.Exit(1)
 	}
 
 	scanner := bufio.NewScanner(stream)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 
-	overview := false
-	autoToggle(requests, reader, overview)
-
-	for scanner.Scan() {
-		var event map[string]json.RawMessage
-		if err := json.Unmarshal(scanner.Bytes(), &event); err != nil {
-			fmt.Fprintln(os.Stderr, "Unmarshal error:", err)
-			continue
+	lines := make(chan []byte)
+	go func() {
+		for scanner.Scan() {
+			// Copy, because the scanner reuses its buffer.
+			lines <- append([]byte(nil), scanner.Bytes()...)
 		}
+		close(lines)
+	}()
 
-		for name, body := range event {
-			switch name {
-			case "OverviewOpenedOrClosed":
-				var ov struct {
-					IsOpen bool `json:"is_open"`
-				}
-				if err := json.Unmarshal(body, &ov); err != nil {
-					fmt.Fprintln(os.Stderr, "Overview error:", err)
-					continue
-				}
-				overview = ov.IsOpen
-				autoToggle(requests, reader, overview)
+	overview := false
+	autoToggle(requests, reader, overview, false)
 
-			case "WorkspacesChanged", "WorkspaceActivated", "WorkspaceActiveWindowChanged",
-				"WindowsChanged", "WindowOpenedOrChanged", "WindowClosed", "WindowFocusChanged":
-				autoToggle(requests, reader, overview)
+	for {
+		select {
+		case <-toggles:
+			autoToggle(requests, reader, overview, true)
+
+		case line, ok := <-lines:
+			if !ok {
+				fmt.Fprintln(os.Stderr, "Event stream closed:", scanner.Err())
+				os.Exit(1)
+			}
+			var event map[string]json.RawMessage
+			if err := json.Unmarshal(line, &event); err != nil {
+				fmt.Fprintln(os.Stderr, "Unmarshal error:", err)
+				continue
+			}
+			for name, body := range event {
+				switch name {
+				case "OverviewOpenedOrClosed":
+					var ov struct {
+						IsOpen bool `json:"is_open"`
+					}
+					if err := json.Unmarshal(body, &ov); err != nil {
+						fmt.Fprintln(os.Stderr, "Overview error:", err)
+						continue
+					}
+					overview = ov.IsOpen
+					autoToggle(requests, reader, overview, false)
+
+				case "WorkspacesChanged", "WorkspaceActivated", "WorkspaceActiveWindowChanged",
+					"WindowsChanged", "WindowOpenedOrChanged", "WindowClosed", "WindowFocusChanged":
+					autoToggle(requests, reader, overview, false)
+				}
 			}
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintln(os.Stderr, "Event stream error:", err)
 	}
 }
